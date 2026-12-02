@@ -51,6 +51,7 @@ export default async function handler(req, res) {
     }
 
     const t = doc.data();
+    const chatId = t.chatId || doc.id;
     const text = 'Hệ thống đã nhận ' + money(b.transferAmount) + ' qua ' + (b.gateway || 'ngân hàng') + '. Thanh toán được xác nhận tự động';
     const batch = db.batch();
 
@@ -62,30 +63,27 @@ export default async function handler(req, res) {
       lastActionBy: 'system'
     });
 
-    if (t.chatId) {
-      const chatRef = db.collection('chats').doc(t.chatId);
-      batch.set(chatRef.collection('messages').doc(), {
-        senderId: t.sellerId,
-        text: text,
-        type: 'system',
-        createdAt: FieldValue.serverTimestamp()
-      });
-      batch.update(chatRef, {
-        lastMessage: text,
-        lastSenderId: t.sellerId,
-        updatedAt: FieldValue.serverTimestamp(),
-        ['unread.' + t.buyerId]: FieldValue.increment(1)
-      });
-    }
+    const chatRef = db.collection('chats').doc(chatId);
+    batch.set(chatRef.collection('messages').doc(), {
+      senderId: t.sellerId,
+      text: text,
+      type: 'text',
+      createdAt: FieldValue.serverTimestamp()
+    });
+    batch.update(chatRef, {
+      lastMessage: text.length > 100 ? text.slice(0, 100) + '…' : text,
+      lastSenderId: t.sellerId,
+      updatedAt: FieldValue.serverTimestamp(),
+      ['unread.' + t.buyerId]: FieldValue.increment(1)
+    });
 
     [t.buyerId, t.sellerId].forEach(uid => {
-      batch.set(db.collection('notifications').doc(), {
-        userId: uid,
-        fromUid: 'system',
+      batch.set(db.collection('users').doc(uid).collection('notifications').doc(), {
         type: 'transaction',
-        title: 'Thanh toán đã được xác nhận',
-        body: text,
-        refId: t.chatId || doc.id,
+        title: ('Giao dịch: ' + (t.productTitle || '')).slice(0, 120),
+        body: text.slice(0, 300),
+        chatId: chatId,
+        fromUid: t.sellerId,
         read: false,
         createdAt: FieldValue.serverTimestamp()
       });
