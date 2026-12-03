@@ -19,6 +19,6 @@
   },
   "homepage": "https://github.com/ngvinhrootvinh75/eFlea-Server#readme",
   "dependencies": {
-    "firebase-admin": "^14.5.1"
+    "firebase-admin": "^13.10.0"
   }
 }
