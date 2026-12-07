@@ -87,6 +87,6 @@ ${RULES}`;
     });
   } catch (e) {
     console.error(e);
-    return res.status(502).json({ error: "AI đang bận, vui lòng thử lại sau" });
+        return res.status(502).json({ error: e.message || "AI đang bận, vui lòng thử lại sau" });
   }
 }
