@@ -117,12 +117,13 @@ function decide(rules, ai) {
   return "pending";
 }
 
-async function notify(uid, type, title, body) {
+async function notify(uid, type, title, body, productId) {
   await db.collection("users").doc(uid).collection("notifications").add({
     type,
     title,
     body,
     chatId: "",
+    productId,
     fromUid: "system",
     read: false,
     createdAt: FieldValue.serverTimestamp(),
@@ -187,10 +188,10 @@ export default async function handler(req, res) {
 
     if (status === "selling") {
       await notify(p.sellerId, "product_approved", "Đăng tin thành công",
-        `Sản phẩm "${p.title}" đã được duyệt và đang hiển thị trên chợ.`);
+        `Sản phẩm "${p.title}" đã được duyệt và đang hiển thị trên chợ.`, productId);
     } else if (status === "hidden") {
       await notify(p.sellerId, "product_hidden", "Tin đăng không được duyệt",
-        `Sản phẩm "${p.title}" vi phạm quy định: ${ai.reason}`);
+        `Sản phẩm "${p.title}" vi phạm quy định: ${ai.reason}`, productId);
     }
 
     return res.status(200).json({ status, reason: aiReason });
