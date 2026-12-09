@@ -121,13 +121,18 @@ async function notify(uid, type, title, body, productId) {
   await db.collection("users").doc(uid).collection("notifications").add({
     type,
     title,
-    body,
+    body: String(body).slice(0, 300),
     chatId: "",
     productId,
     fromUid: "system",
     read: false,
     createdAt: FieldValue.serverTimestamp(),
   });
+}
+
+async function notifyAdmins(type, title, body, productId) {
+  const admins = await db.collection("users").where("role", "==", "admin").get();
+  await Promise.all(admins.docs.map((d) => notify(d.id, type, title, body, productId)));
 }
 
 export default async function handler(req, res) {
@@ -176,6 +181,9 @@ export default async function handler(req, res) {
     if (aiError) reasons.push(`AI lỗi: ${aiError}`);
     const aiReason = reasons.join(" | ").slice(0, 500);
 
+    const sellerReason = [...rules.flags, ai && ai.reason].filter(Boolean).join("; ")
+      || "Hệ thống chưa thể tự kiểm duyệt";
+
     await ref.update({
       status,
       aiChecked: true,
@@ -192,6 +200,13 @@ export default async function handler(req, res) {
     } else if (status === "hidden") {
       await notify(p.sellerId, "product_hidden", "Tin đăng không được duyệt",
         `Sản phẩm "${p.title}" vi phạm quy định: ${ai.reason}`, productId);
+      await notifyAdmins("admin_ai_hidden", "AI đã ẩn một tin đăng",
+        `"${p.title}" (${p.sellerName || "người bán"}): ${aiReason}`, productId);
+    } else {
+      await notify(p.sellerId, "product_review", "Tin đăng cần Admin xem xét",
+        `Sản phẩm "${p.title}" chưa được duyệt tự động. Lý do: ${sellerReason}. Admin sẽ xem xét sớm.`, productId);
+      await notifyAdmins("admin_review", "Có tin đăng cần duyệt",
+        `"${p.title}" (${p.sellerName || "người bán"}): ${aiReason}`, productId);
     }
 
     return res.status(200).json({ status, reason: aiReason });
