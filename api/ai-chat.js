@@ -2,11 +2,11 @@ import { getUser } from "../lib/auth.js";
 import { db } from "../lib/firebase.js";
 import { callGemini } from "../lib/gemini.js";
 
-export const config = { maxDuration: 60 };
+export const config = { maxDuration: 90 };
 
 const MAX_HISTORY = 12;
-const MAX_TOOL_ROUNDS = 3;
-const DEADLINE_MS = 45000;
+const MAX_TOOL_ROUNDS = 2;
+const DEADLINE_MS = 80000;
 const MAX_RESULTS = 6;
 
 const POLICY = `Bạn là "Trợ lý eFlea", trợ lý AI của eFlea Market, ứng dụng mua bán đồ cũ ở Việt Nam.
@@ -241,10 +241,19 @@ export default async function handler(req, res) {
       const left = DEADLINE_MS - (Date.now() - start);
       if (left < 6000) break;
 
-      const { data } = await callGemini(
-        { systemInstruction: { parts: [{ text: system }] }, contents, tools },
-        { callTimeoutMs: Math.min(20000, left), totalBudgetMs: left }
-      );
+      let data;
+      try {
+        ({ data } = await callGemini(
+          { systemInstruction: { parts: [{ text: system }] }, contents, tools },
+          { callTimeoutMs: Math.min(35000, left), totalBudgetMs: left, thinkingLevel: "minimal" }
+        ));
+      } catch (e) {
+        if (shown.size) {
+          reply = "Mình tìm được một số sản phẩm phù hợp bên dưới, bạn bấm vào để xem chi tiết nhé.";
+          break;
+        }
+        throw e;
+      }
 
       const content = data?.candidates?.[0]?.content;
       const parts = content?.parts || [];
@@ -271,6 +280,7 @@ export default async function handler(req, res) {
       contents.push({ role: "user", parts: responses });
     }
 
+    if (!reply && shown.size) reply = "Mình tìm được một số sản phẩm phù hợp bên dưới, bạn bấm vào để xem chi tiết nhé.";
     if (!reply) reply = "Mình chưa trả lời được câu này, bạn thử hỏi lại ngắn gọn hơn nhé.";
     reply = reply.replace(/\*\*/g, "").replace(/^#+\s*/gm, "").slice(0, 2000);
 
