@@ -7,6 +7,7 @@ export const config = { maxDuration: 120 };
 
 const CONFIDENCE = 0.8;
 const MAX_POSTS_PER_HOUR = 5;
+const MAX_RECHECKS = 5;
 const MODERATE_MODELS = ["gemini-flash-latest", "gemini-flash-lite-latest", "gemini-4-hydrogen"];
 
 const BANNED_WORDS = [
@@ -137,6 +138,11 @@ async function notifyAdmins(type, title, body, productId) {
   await Promise.all(admins.docs.map((d) => notify(d.id, type, title, body, productId)));
 }
 
+function canRecheck(p) {
+  if (p.status === "selling" || p.status === "pending") return true;
+  return p.status === "hidden" && p.moderatedBy === "ai" && p.aiVerdict === "reject";
+}
+
 export default async function handler(req, res) {
   if (req.method !== "POST") return res.status(405).json({ error: "Chỉ hỗ trợ POST" });
 
@@ -144,6 +150,7 @@ export default async function handler(req, res) {
   if (!user) return res.status(401).json({ error: "Chưa đăng nhập" });
 
   const productId = String(req.body?.productId || "").trim();
+  const recheck = req.body?.recheck === true;
   if (!productId) return res.status(400).json({ error: "Thiếu productId" });
 
   try {
@@ -153,8 +160,29 @@ export default async function handler(req, res) {
 
     const p = snap.data();
     if (p.sellerId !== user.uid) return res.status(403).json({ error: "Không có quyền" });
-    if (p.status !== "pending" || p.aiChecked) {
+
+    if (!recheck && (p.status !== "pending" || p.aiChecked)) {
       return res.status(200).json({ status: p.status, skipped: true });
+    }
+    if (recheck && !canRecheck(p)) {
+      return res.status(200).json({ status: p.status, skipped: true });
+    }
+
+    const prevStatus = p.status;
+
+    if (recheck && (Number(p.aiChecks) || 0) >= MAX_RECHECKS) {
+      const reason = `Tin đã sửa quá ${MAX_RECHECKS} lần, cần Admin duyệt`;
+      await ref.update({
+        status: "pending",
+        aiReason: reason,
+        moderatedBy: "",
+        moderatedAt: FieldValue.serverTimestamp(),
+      });
+      await notify(p.sellerId, "product_review", "Tin đăng cần Admin xem xét",
+        `Sản phẩm "${p.title}" đã được sửa nhiều lần nên cần Admin duyệt lại.`, productId);
+      await notifyAdmins("admin_review", "Có tin đăng cần duyệt",
+        `"${p.title}" (${p.sellerName || "người bán"}): ${reason}`, productId);
+      return res.status(200).json({ status: "pending", reason });
     }
 
     const [mine, catDoc] = await Promise.all([
@@ -165,7 +193,7 @@ export default async function handler(req, res) {
     const recentCount = mine.docs.filter((d) => toMillis(d.data().createdAt) >= hourAgo).length;
     const categoryName = catDoc && catDoc.exists ? catDoc.data().name || p.categoryId : p.categoryId || "Không rõ";
 
-    const rules = checkRules(p, recentCount);
+    const rules = checkRules(p, recheck ? 0 : recentCount);
 
     let ai = null;
     let aiError = null;
@@ -177,7 +205,9 @@ export default async function handler(req, res) {
       }
     }
 
-    const status = decide(rules, ai);
+    let status = decide(rules, ai);
+    if (recheck && !ai && !rules.flags.length && prevStatus === "selling") status = "selling";
+
     const reasons = [...rules.flags];
     if (ai && ai.reason) reasons.push(`AI: ${ai.reason}`);
     if (aiError) reasons.push(`AI lỗi: ${aiError}`);
@@ -199,6 +229,7 @@ export default async function handler(req, res) {
       ...(embedding ? { embedding } : {}),
       status,
       aiChecked: true,
+      aiChecks: FieldValue.increment(recheck ? 1 : 0),
       aiVerdict: ai ? ai.verdict : "none",
       aiConfidence: ai ? ai.confidence : 0,
       aiReason,
@@ -207,8 +238,10 @@ export default async function handler(req, res) {
     });
 
     if (status === "selling") {
-      await notify(p.sellerId, "product_approved", "Đăng tin thành công",
-        `Sản phẩm "${p.title}" đã được duyệt và đang hiển thị trên chợ.`, productId);
+      if (prevStatus !== "selling") {
+        await notify(p.sellerId, "product_approved", recheck ? "Tin đăng đã được duyệt lại" : "Đăng tin thành công",
+          `Sản phẩm "${p.title}" đã được duyệt và đang hiển thị trên chợ.`, productId);
+      }
     } else if (status === "hidden") {
       await notify(p.sellerId, "product_hidden", "Tin đăng không được duyệt",
         `Sản phẩm "${p.title}" vi phạm quy định: ${ai.reason}`, productId);
