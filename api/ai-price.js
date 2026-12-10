@@ -3,9 +3,18 @@ import { callGemini } from "../lib/gemini.js";
 
 export const config = { maxDuration: 60 };
 
-// Gói miễn phí không có Google Search -> mặc định tắt.
-// Có billing thì thêm biến GEMINI_SEARCH=on trên Vercel để bật.
 const SEARCH_ENABLED = process.env.GEMINI_SEARCH === "on";
+
+const SCHEMA = {
+  type: "OBJECT",
+  properties: {
+    found: { type: "BOOLEAN" },
+    priceMin: { type: "INTEGER" },
+    priceMax: { type: "INTEGER" },
+    note: { type: "STRING" },
+  },
+  required: ["found", "priceMin", "priceMax", "note"],
+};
 
 function buildPrompt(title, condition, useSearch) {
   const how = useSearch
@@ -16,18 +25,21 @@ function buildPrompt(title, condition, useSearch) {
 - Tình trạng: ${condition || "Đã qua sử dụng"}
 
 Ước lượng khoảng giá bán lại hợp lý cho đúng tình trạng trên.
+Nếu tên chung chung, không rõ model hay đời máy, hãy ước lượng theo các mẫu phổ biến nhất đang được rao bán đồ cũ và nói rõ điều đó trong note.
 Khoảng giá không quá rộng (giá cao nhất không quá 2 lần giá thấp nhất).
-Chỉ trả về đúng 1 đối tượng JSON, không thêm chữ nào khác:
-{"found": true, "priceMin": 0, "priceMax": 0, "note": "1 câu ngắn giải thích"}
 - priceMin, priceMax: số nguyên, đơn vị VNĐ.
-- found = false nếu không có thông tin giá đáng tin cậy.`;
+- note: 1 câu ngắn giải thích.
+- found = false CHỈ KHI tên không phải là một món đồ có thể đem bán.${useSearch ? `
+Chỉ trả về đúng 1 đối tượng JSON, không thêm chữ nào khác:
+{"found": true, "priceMin": 0, "priceMax": 0, "note": ""}` : ""}`;
 }
 
 async function askPrice(title, condition, useSearch) {
   const body = { contents: [{ role: "user", parts: [{ text: buildPrompt(title, condition, useSearch) }] }] };
   if (useSearch) body.tools = [{ google_search: {} }];
+  else body.generationConfig = { responseMimeType: "application/json", responseSchema: SCHEMA };
 
-  const { text, data } = await callGemini(body);
+  const { text, data } = await callGemini(body, { thinkingLevel: "minimal" });
   const match = text.match(/\{[\s\S]*\}/);
   let result;
   try {
@@ -60,21 +72,27 @@ export default async function handler(req, res) {
 
     if (SEARCH_ENABLED) {
       try {
-        out = await askPrice(title, condition, true);        // Tra Google
+        out = await askPrice(title, condition, true);
+        if (!out.result.found || !(Number(out.result.priceMax) > 0)) {
+          out = null;
+          estimated = true;
+        }
       } catch (e) {
         if (e.status !== 429) throw e;
         console.warn("Hết lượt Google Search, chuyển sang AI ước lượng");
         estimated = true;
       }
     }
-    if (!out) out = await askPrice(title, condition, false); // AI tự ước lượng
+    if (!out) out = await askPrice(title, condition, false);
 
     const { result, sources } = out;
     let min = Math.round(Number(result.priceMin) || 0);
     let max = Math.round(Number(result.priceMax) || 0);
     if (min > max) [min, max] = [max, min];
+    if (min <= 0 && max > 0) min = Math.round(max / 2);
     if (!result.found || max <= 0) {
-      return res.status(404).json({ error: "Chưa tìm được giá tham khảo cho sản phẩm này" });
+      console.warn(`Không định giá được "${title}": ${JSON.stringify(result)}`);
+      return res.status(404).json({ error: "Chưa tìm được giá tham khảo, hãy ghi rõ tên hoặc model sản phẩm" });
     }
 
     return res.status(200).json({
