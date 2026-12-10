@@ -1,6 +1,7 @@
 import { getUser } from "../lib/auth.js";
 import { db, FieldValue } from "../lib/firebase.js";
 import { callGemini } from "../lib/gemini.js";
+import { callGemini } from "../lib/gemini.js";
 
 export const config = { maxDuration: 120 };
 
@@ -184,7 +185,17 @@ export default async function handler(req, res) {
     const sellerReason = [...rules.flags, ai && ai.reason].filter(Boolean).join("; ")
       || "Hệ thống chưa thể tự kiểm duyệt";
 
+        let embedding = null;
+    if (status !== "hidden") {
+      try {
+        embedding = FieldValue.vector(await embedText(productText(p, categoryName), "RETRIEVAL_DOCUMENT"));
+      } catch (e) {
+        console.error("Embedding lỗi:", e.message);
+      }
+    }
+
     await ref.update({
+      ...(embedding ? { embedding } : {}),
       status,
       aiChecked: true,
       aiVerdict: ai ? ai.verdict : "none",

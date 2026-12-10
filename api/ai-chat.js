@@ -1,6 +1,7 @@
 import { getUser } from "../lib/auth.js";
 import { db } from "../lib/firebase.js";
 import { callGemini } from "../lib/gemini.js";
+import { embedText, toVector, cosine } from "../lib/embedding.js";
 
 export const config = { maxDuration: 90 };
 
@@ -8,6 +9,9 @@ const MAX_HISTORY = 12;
 const MAX_TOOL_ROUNDS = 2;
 const DEADLINE_MS = 80000;
 const MAX_RESULTS = 6;
+const SEMANTIC_MIN = 0.6;
+const PRICE_SEMANTIC_MIN = 0.72;
+const CHAT_MODELS = ["gemini-flash-lite-latest", "gemini-flash-latest"];
 
 const POLICY = `Bạn là "Trợ lý eFlea", trợ lý AI của eFlea Market, ứng dụng mua bán đồ cũ ở Việt Nam.
 
@@ -29,7 +33,9 @@ Cách trả lời:
 - Luôn trả lời bằng tiếng Việt, thân thiện, ngắn gọn, tối đa khoảng 120 từ.
 - Viết chữ thường, không dùng markdown, không dùng ký tự * hoặc #. Có thể xuống dòng và dùng dấu "-" để liệt kê.
 - Giá ghi dạng 11.500.000đ.
-- Khi người dùng muốn tìm hoặc mua đồ, luôn gọi searchProducts. Chỉ nhắc tới sản phẩm có trong kết quả công cụ, không bịa sản phẩm, giá hay người bán.
+- Khi người dùng muốn mua đồ nhưng nhu cầu còn chung chung (chưa rõ ngân sách, loại hoặc mục đích dùng), hãy hỏi lại tối đa 2 câu ngắn để làm rõ trước, chưa gọi công cụ.
+- Khi đã biết đủ nhu cầu, hoặc người dùng nói rõ ngay từ đầu, gọi searchProducts. Trong query hãy mô tả nhu cầu bằng lời tự nhiên (ví dụ: điện thoại chụp ảnh đẹp pin trâu), hệ thống tìm theo ngữ nghĩa nên không cần đúng tên sản phẩm. Sau đó tư vấn nên chọn món nào và vì sao.
+- Chỉ nhắc tới sản phẩm có trong kết quả công cụ, không bịa sản phẩm, giá hay người bán.
 - Sản phẩm tìm được sẽ hiện thành thẻ bên dưới câu trả lời, nên chỉ cần nhận xét ngắn, không cần liệt kê lại đầy đủ.
 - Không tìm thấy thì nói rõ và gợi ý đổi từ khóa hoặc nới khoảng giá.
 - Khi hỏi giá, gọi marketPriceStats rồi đưa ra một khoảng giá hợp lý và giải thích ngắn.
@@ -69,7 +75,7 @@ function buildTools(categories) {
         parameters: {
           type: "OBJECT",
           properties: {
-            query: { type: "STRING", description: "Từ khóa sản phẩm, ví dụ: macbook air, iphone 12, bàn học" },
+            query: { type: "STRING", description: "Nhu cầu hoặc tên sản phẩm bằng lời tự nhiên, ví dụ: laptop mỏng nhẹ cho sinh viên, iphone 12, đồ học online" },
             categoryId: { type: "STRING", enum: categories.map((c) => c.id), description: "Danh mục nếu người dùng nói rõ" },
             minPrice: { type: "NUMBER", description: "Giá thấp nhất, VNĐ" },
             maxPrice: { type: "NUMBER", description: "Giá cao nhất, VNĐ" },
@@ -107,10 +113,10 @@ function createContext(uid, categories) {
     if (!sellingCache) {
       const snap = await db.collection("products").where("status", "==", "selling").limit(500).get();
       sellingCache = snap.docs.map((d) => {
-        const p = d.data();
+        const { embedding, ...p } = d.data();
         const title = normalize(p.title);
         const extra = normalize(`${(p.keywords || []).join(" ")} ${catName[p.categoryId] || ""} ${p.description || ""}`);
-        return { id: d.id, p, title, extra, place: normalize(p.location) };
+        return { id: d.id, p, vec: toVector(embedding), title, extra, place: normalize(p.location) };
       });
     }
     return sellingCache;
@@ -125,9 +131,27 @@ function createContext(uid, categories) {
     return s;
   }
 
-  async function match(args) {
+  const queryVecs = new Map();
+
+  async function queryVector(query) {
+    const key = normalize(query);
+    if (!key) return null;
+    if (!queryVecs.has(key)) {
+      try {
+        queryVecs.set(key, await embedText(query, "RETRIEVAL_QUERY"));
+      } catch (e) {
+        console.error("Embedding câu hỏi lỗi:", e.message);
+        queryVecs.set(key, null);
+      }
+    }
+    return queryVecs.get(key);
+  }
+
+  async function match(args, minSim = SEMANTIC_MIN) {
     const all = await loadSelling();
+    const qVec = await queryVector(args.query);
     const tokens = normalize(args.query).split(" ").filter((t) => t.length >= 2);
+    const need = Math.max(1, Math.ceil(tokens.length / 2));
     const minPrice = Number(args.minPrice) || 0;
     const maxPrice = Number(args.maxPrice) || 0;
     const place = normalize(args.location);
@@ -139,9 +163,14 @@ function createContext(uid, categories) {
       .filter((it) => !maxPrice || Number(it.p.price) <= maxPrice)
       .filter((it) => !place || it.place.includes(place))
       .filter((it) => !cond || normalize(it.p.condition).includes(cond))
-      .map((it) => ({ it, s: tokens.length ? score(it, tokens) : 1 }))
-      .filter((x) => x.s >= Math.max(1, Math.ceil(tokens.length / 2)))
-      .sort((a, b) => b.s - a.s || toMillis(b.it.p.createdAt) - toMillis(a.it.p.createdAt))
+      .map((it) => {
+        const kw = tokens.length ? score(it, tokens) : 0;
+        const sim = qVec && it.vec ? cosine(qVec, it.vec) : 0;
+        const ok = !tokens.length || kw >= need || sim >= minSim;
+        return { it, ok, rank: sim * 10 + kw };
+      })
+      .filter((x) => x.ok)
+      .sort((a, b) => b.rank - a.rank || toMillis(b.it.p.createdAt) - toMillis(a.it.p.createdAt))
       .map((x) => x.it);
   }
 
@@ -173,7 +202,7 @@ function createContext(uid, categories) {
     },
 
     async marketPriceStats(args) {
-      const prices = (await match({ query: args.query }))
+      const prices = (await match({ query: args.query }, PRICE_SEMANTIC_MIN))
         .map((x) => Number(x.p.price))
         .filter((v) => v > 0)
         .sort((a, b) => a - b);
@@ -245,7 +274,7 @@ export default async function handler(req, res) {
       try {
         ({ data } = await callGemini(
           { systemInstruction: { parts: [{ text: system }] }, contents, tools },
-          { callTimeoutMs: Math.min(35000, left), totalBudgetMs: left, thinkingLevel: "minimal" }
+          { callTimeoutMs: Math.min(30000, left), totalBudgetMs: left, thinkingLevel: "minimal", models: CHAT_MODELS }
         ));
       } catch (e) {
         if (shown.size) {
