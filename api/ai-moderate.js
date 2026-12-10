@@ -7,6 +7,7 @@ export const config = { maxDuration: 120 };
 
 const CONFIDENCE = 0.8;
 const MAX_POSTS_PER_HOUR = 5;
+const MODERATE_MODELS = ["gemini-flash-latest", "gemini-flash-lite-latest", "gemini-4-hydrogen"];
 
 const BANNED_WORDS = [
   "ma túy","cần sa", "thuốc lắc", "súng", "đạn", "vũ khí", "dao găm",
@@ -102,7 +103,7 @@ Mô tả: ${p.description || ""}`;
         required: ["verdict", "reason", "confidence"],
       },
     },
-  }, { callTimeoutMs: 50000, totalBudgetMs: 110000 });
+  }, { callTimeoutMs: 40000, totalBudgetMs: 110000, models: MODERATE_MODELS });
 
   const r = JSON.parse(text);
   return {
